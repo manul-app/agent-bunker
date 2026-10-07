@@ -87,9 +87,12 @@ resolve_target_dir() {
     local input_path="$1"
     resolve_project_dirs
 
+    # ${arr[@]:0:1} is the first element in both bash and zsh; ${arr[0]} is
+    # empty in zsh, whose arrays start at 1.
     local default_container_mount="/projects"
     if [ ${#PROJECT_MAPPINGS[@]} -gt 0 ]; then
-        default_container_mount="${PROJECT_MAPPINGS[0]##*|}"
+        local first_mapping="${PROJECT_MAPPINGS[@]:0:1}"
+        default_container_mount="${first_mapping##*|}"
     fi
 
     # 1. If user provided a specific folder name or path
@@ -229,10 +232,9 @@ recreate-bunker() {
 # an existing container was created with a different set of project mounts.
 desired_mount_signature() {
     {
-        local i=0
-        while [ $i -lt ${#PROJECT_MOUNTS[@]} ]; do
-            [ "${PROJECT_MOUNTS[$i]}" = "-v" ] && echo "${PROJECT_MOUNTS[$((i + 1))]}"
-            i=$((i + 1))
+        local mapping
+        for mapping in "${PROJECT_MAPPINGS[@]}"; do
+            echo "${mapping%%|*}:${mapping##*|}"
         done
         echo "$BUNKER_CACHE/.claude-docker-state:/home/devuser/.claude"
         echo "$BUNKER_CACHE/.codex-docker-state:/home/devuser/.codex"
@@ -257,9 +259,10 @@ build_container_env() {
         -e OPENAI_API_KEY="$OPENAI_API_KEY"
         -e GEMINI_API_KEY="$GEMINI_API_KEY"
     )
-    local key
+    # Declared once outside the loop: zsh prints an existing local (val='...')
+    # when it is redeclared without a value.
+    local key val
     for key in ANTHROPIC_API_KEY BAILIAN_CODING_PLAN_API_KEY XAI_API_KEY GROK_DEPLOYMENT_KEY GIT_USER_NAME GIT_USER_EMAIL; do
-        local val
         eval "val=\"\${$key}\""
         [ -n "$val" ] && CONTAINER_ENV+=(-e "$key=$val")
     done
