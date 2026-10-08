@@ -20,13 +20,6 @@ RUN apt-get update && apt-get install -y \
     python3 \
     python3-pip \
     python3-venv \
-    php-cli \
-    php-curl \
-    php-mbstring \
-    php-xml \
-    php-zip \
-    php-pgsql \
-    php-sqlite3 \
     postgresql-client \
     # Headless browser dependencies for Playwright / Chromium
     libnss3 \
@@ -72,6 +65,30 @@ RUN set -eux; \
     rm "/tmp/$tarball"; \
     /usr/local/go/bin/go version
 ENV PATH="/usr/local/go/bin:$PATH"
+
+# 2b. Install PHP from packages.sury.org: bookworm ships only 8.2, and projects
+# that require ^8.3 cannot even load their vendor/autoload.php under it. Several
+# versions sit side by side as php8.x; plain `php` stays PHP_DEFAULT, and a
+# project picks its own version by calling php8.x directly (linters that run
+# in a php:8.x Docker image elsewhere run natively here, since the bunker has
+# no Docker daemon).
+ARG PHP_VERSIONS="8.2 8.3 8.4 8.5"
+ARG PHP_DEFAULT=8.2
+RUN set -eux; \
+    curl -fsSLo /tmp/debsuryorg-archive-keyring.deb https://packages.sury.org/debsuryorg-archive-keyring.deb; \
+    dpkg -i /tmp/debsuryorg-archive-keyring.deb; \
+    rm /tmp/debsuryorg-archive-keyring.deb; \
+    echo "deb [signed-by=/usr/share/keyrings/debsuryorg-archive-keyring.gpg] https://packages.sury.org/php/ bookworm main" \
+        > /etc/apt/sources.list.d/php.list; \
+    apt-get update; \
+    pkgs=""; \
+    for v in $PHP_VERSIONS; do \
+        pkgs="$pkgs php$v-cli php$v-curl php$v-mbstring php$v-xml php$v-zip php$v-pgsql php$v-sqlite3"; \
+    done; \
+    apt-get install -y --no-install-recommends $pkgs; \
+    update-alternatives --set php "/usr/bin/php$PHP_DEFAULT"; \
+    rm -rf /var/lib/apt/lists/*; \
+    php -v
 
 # 3. Install Mailpit binary
 RUN curl -sL https://raw.githubusercontent.com/axllent/mailpit/develop/install.sh | bash
