@@ -135,6 +135,42 @@ bunker my-cool-app
 bunker my-cool-app/backend
 ```
 
+If the first argument is not an existing directory, it is the prompt, and Claude starts with it in the current directory:
+```bash
+bunker "/my-skill https://github.com/owner/repo"
+bunker my-cool-app "fix the failing tests"
+```
+
+### Background Jobs (`bunker-batch`)
+
+Run many Claude prompts unattended, for example overnight, and answer their questions in the morning. Run it from a project inside `PROJECTS_DIRS`: the jobs work there and write their results there.
+
+```bash
+cd ~/projects/reviews
+bunker-batch run jobs.txt      # queue the jobs and return; they keep running when the terminal closes
+bunker-batch status            # summary: done, running, queued, failed, waiting for answers
+bunker-batch status 7          # one job: prompt, time, cost, last answer, errors
+bunker-batch answer            # all open questions in one file; answers go back to the jobs
+bunker-batch answer 7          # open job 7's session interactively
+bunker-batch cancel [7]        # stop one job, or every job of this project
+```
+
+`jobs.txt` holds one prompt per line. A line that starts with a space or a tab continues the previous one; lines starting with `#` are skipped:
+```text
+/my-skill https://github.com/owner/repo-one
+  https://drive.google.com/file/d/…/view
+/my-skill https://github.com/owner/repo-two
+```
+
+How it works:
+
+- Each job is a separate `claude -p` session with `--dangerously-skip-permissions`, running in the container. At most `BUNKER_BATCH_JOBS` (default 4) run at once across the container; the rest wait. One run is limited by `BUNKER_BATCH_TIMEOUT` (default `4h`).
+- Nobody is there to answer, so every job is told not to ask: where a person's choice is needed, it takes the cautious, reversible option, finishes the work and lists the question at the end of its answer. It also skips irreversible or outward steps the prompt does not demand (push, publishing, deleting, messages, load on other servers) and asks about them instead.
+- `bunker-batch answer` gathers every open question into `bunker-answers.md` and opens it in `$EDITOR` (default `vi`; for a GUI editor that waits, set e.g. `EDITOR="code -w"`). Write an answer after `Ответ:`; an empty answer keeps what the job chose. When the editor closes, each job with answers resumes its own session in the background with them and redoes what depends on them. New questions, if any, appear in `status` and in the next `answer`. Saved the file in another editor instead? Send it with `bunker-batch answer --send`.
+- `bunker-batch run` with the same file again skips finished jobs and restarts failed, timed-out, interrupted and cancelled ones.
+- State lives in `<project>/.bunker-batch/` (git-ignored by itself), so `status` and `answer` work after container restarts. A container restart interrupts running jobs: rerun the file.
+- On macOS `bunker-batch` keeps the Mac awake with `caffeinate -i` while jobs are queued or running. That stops idle sleep, not lid-close sleep: keep the lid open or the Mac on power with an external display.
+
 How to run Antigraviry:
 
 ```bash

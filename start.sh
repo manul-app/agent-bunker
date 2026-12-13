@@ -408,12 +408,28 @@ bunker-shell() {
     docker exec -it -w "$target_dir" agent-bunker /bin/bash
 }
 
-# Launch Claude autonomous agent inside container in target directory
+# True when $1 names a project directory: a host path or a subfolder of a
+# mapped project root. Anything else (a prompt, a /skill call) is not a target.
+_bunker_is_target() {
+    [ -n "$1" ] || return 1
+    [[ "$1" == -* ]] && return 1
+    [ -d "$1" ] && return 0
+    resolve_project_dirs
+    local mapping
+    for mapping in "${PROJECT_MAPPINGS[@]}"; do
+        [ -d "${mapping%%|*}/$1" ] && return 0
+    done
+    return 1
+}
+
+# Launch Claude autonomous agent inside container in target directory.
+# The first argument is the target only when it is an existing directory, so
+# `bunker "/some-skill https://..."` starts Claude with that prompt in $PWD.
 bunker() {
     local target_input=""
     local agent_args=()
 
-    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+    if [ $# -gt 0 ] && _bunker_is_target "$1"; then
         target_input="$1"
         shift
     fi
@@ -427,6 +443,59 @@ bunker() {
     ensure_target_dir "$target_dir" || return 1
     echo "Launching Claude Code inside AgentBunker in: $target_dir"
     docker exec -it -w "$target_dir" agent-bunker claude --dangerously-skip-permissions "${agent_args[@]}"
+}
+
+# Background Claude jobs in the current project: run, status, answer, cancel.
+# The jobs live in the container and outlive this terminal; see README.
+bunker-batch() {
+    local target_dir mapping inside=""
+    resolve_project_dirs
+    for mapping in "${PROJECT_MAPPINGS[@]}"; do
+        [[ "$PWD" == "${mapping%%|*}"* ]] && inside=1
+    done
+    if [ -z "$inside" ]; then
+        echo "ERROR: run bunker-batch from a project inside PROJECTS_DIRS: jobs write their results there." >&2
+        return 1
+    fi
+    target_dir="$(resolve_target_dir "")"
+
+    start-bunker || return 1
+    ensure_target_dir "$target_dir" || return 1
+    # Always ship the current script, so a change does not need an image rebuild.
+    docker cp "$SCRIPT_DIR/bunker-batch" agent-bunker:/usr/local/bin/bunker-batch >/dev/null || return 1
+
+    local tty_flags=(-i)
+    [ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
+
+    if [ "$1" = "answer" ] && [ $# -eq 1 ]; then
+        # All open questions in one file, edited on the host, then sent.
+        docker exec "${tty_flags[@]}" -e BUNKER_BATCH_EDITOR_FLOW=1 -w "$target_dir" agent-bunker \
+            bunker-batch answer || return $?
+        if [ -f "$PWD/bunker-answers.md" ]; then
+            sh -c "${EDITOR:-vi} \"\$1\"" sh "$PWD/bunker-answers.md" || return $?
+            docker exec "${tty_flags[@]}" -w "$target_dir" agent-bunker bunker-batch answer --send || return $?
+        fi
+    else
+        docker exec "${tty_flags[@]}" -w "$target_dir" agent-bunker bunker-batch "$@" || return $?
+    fi
+    _bunker_batch_keep_awake
+}
+
+# On macOS keep the Mac awake while any background job is queued or running:
+# a sleeping Mac pauses Docker and the jobs with it.
+_bunker_batch_keep_awake() {
+    command -v caffeinate >/dev/null 2>&1 || return 0
+    docker exec agent-bunker bunker-batch _active >/dev/null 2>&1 || return 0
+    local pidfile="$BUNKER_CACHE/bunker-batch-awake.pid"
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        return 0
+    fi
+    (
+        nohup caffeinate -i sh -c \
+            'while docker exec agent-bunker bunker-batch _active >/dev/null 2>&1; do sleep 60; done' \
+            >/dev/null 2>&1 &
+        echo $! > "$pidfile"
+    )
 }
 
 # Launch OpenAI Codex CLI inside container
@@ -560,6 +629,10 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
         x|grok)
             shift
             bunker-x "$@"
+            ;;
+        batch)
+            shift
+            bunker-batch "$@"
             ;;
         bunker|claude|run)
             shift

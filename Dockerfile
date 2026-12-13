@@ -113,7 +113,8 @@ RUN useradd -m -s /bin/bash devuser && \
 # 7. Copy firewall setup and entrypoint scripts
 COPY setup-firewall.sh /usr/local/bin/setup-firewall.sh
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 755 /usr/local/bin/setup-firewall.sh /usr/local/bin/entrypoint.sh
+COPY bunker-batch /usr/local/bin/bunker-batch
+RUN chmod 755 /usr/local/bin/setup-firewall.sh /usr/local/bin/entrypoint.sh /usr/local/bin/bunker-batch
 
 USER devuser
 WORKDIR /projects

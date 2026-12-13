@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""bunker-batch: фоновые задания Claude Code внутри AgentBunker.
+
+Запускается в каталоге проекта, туда же задания пишут свои результаты.
+
+  bunker-batch run <файл>        запустить задания из файла; повтор доделывает упавшие
+  bunker-batch status [номер]    сводка или подробности одного задания
+  bunker-batch answer            все открытые вопросы в bunker-answers.md, ответы уходят в фон
+  bunker-batch answer <номер>    открыть сессию задания интерактивно
+  bunker-batch cancel [номер]    остановить одно задание или все задания проекта
+
+Файл заданий: одна строка — один промпт. Строка, которая начинается с пробела
+или табуляции, продолжает предыдущую. Строки с # в начале пропускаются.
+
+Переменные окружения:
+  BUNKER_BATCH_JOBS      сколько заданий идут одновременно, на весь контейнер (4)
+  BUNKER_BATCH_TIMEOUT   предел на один запуск задания: 30m, 4h (4h)
+"""
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+SELF = os.path.realpath(__file__)
+STATE = ".bunker-batch"
+JOBS = os.path.join(STATE, "jobs")
+ANSWERS = "bunker-answers.md"
+HOME_STATE = os.path.join(os.path.expanduser("~/.claude"), "bunker-batch")
+SLOTS = os.path.join(HOME_STATE, "slots")
+REGISTRY = os.path.join(HOME_STATE, "projects")
+MAX_JOBS = int(os.environ.get("BUNKER_BATCH_JOBS", "4"))
+TIMEOUT = os.environ.get("BUNKER_BATCH_TIMEOUT", "4h")
+
+ACTIVE = ("queued", "running")
+FAILED = ("failed", "timeout", "interrupted")
+
+BATCH_PROMPT = """\
+Ты выполняешь задание в фоновом режиме bunker-batch. Человека рядом нет: он прочитает результат позже и ответит на вопросы, если они будут.
+
+- Не задавай вопросов и не жди ответа, AskUserQuestion недоступен. Где нужен выбор человека, выбери осторожный и обратимый вариант, доведи работу до конца и запиши вопрос.
+- Не делай необратимого и выходящего наружу, чего задание прямо не требует: push, публикации, удаления, сообщения людям, нагрузка на чужие серверы. Отложи такой шаг и запиши вопрос.
+- Закончи ответ блоком строго такого вида, по одной строке на вопрос:
+
+ВОПРОСЫ:
+1. <что неясно> | Принято: <что ты выбрал> | Если иначе: <что изменится>
+QUESTIONS: <число вопросов>
+
+Если вопросов нет, последней строкой выведи только QUESTIONS: 0.
+"""
+
+
+def die(msg, code=1):
+    print(f"bunker-batch: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def parse_duration(s):
+    m = re.fullmatch(r"(\d+)([smh]?)", s.strip())
+    if not m:
+        die(f"непонятный BUNKER_BATCH_TIMEOUT: {s}")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+# ---------- задания на диске ----------
+
+class Job:
+    def __init__(self, jid):
+        self.id = int(jid)
+        self.dir = os.path.join(JOBS, str(self.id))
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def get(self, name, default=""):
+        try:
+            with open(self.path(name)) as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return default
+
+    def put(self, name, value):
+        tmp = self.path(name + ".tmp")
+        with open(tmp, "w") as f:
+            f.write(f"{value}\n")
+        os.replace(tmp, self.path(name))
+
+    def drop(self, name):
+        try:
+            os.remove(self.path(name))
+        except FileNotFoundError:
+            pass
+
+    def alive(self):
+        pid = self.get("pid")
+        if not pid:
+            return True  # воркер ещё стартует
+        try:
+            with open(f"/proc/{int(pid)}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (FileNotFoundError, ValueError, IndexError):
+            return False
+
+    def state(self):
+        s = self.get("state")
+        if s in ACTIVE and not self.alive():
+            return "interrupted"
+        return s
+
+    def result(self):
+        try:
+            with open(self.path("result.json")) as f:
+                return json.load(f)
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def result_text(self):
+        return self.result().get("result") or ""
+
+    def questions(self):
+        """(число или None, [(номер, текст)]) из последнего ответа."""
+        return parse_questions(self.result_text())
+
+    def open_questions(self):
+        """Вопросы, на которые ещё не ответили и которые не отложили."""
+        if self.state() != "done" or self.get("manual"):
+            return []
+        if self.get("seen") == self.get("finished"):
+            return []
+        return self.questions()[1]
+
+    def title(self, width=70):
+        p = " ".join(self.get("prompt").split())
+        return p if len(p) <= width else p[: width - 1] + "…"
+
+
+def parse_questions(text):
+    marks = list(re.finditer(r"^\s*QUESTIONS:\s*(\d+)\s*$", text, re.M))
+    if not marks:
+        return None, []
+    end = marks[-1].start()
+    start = text.rfind("ВОПРОСЫ:", 0, end)
+    qs = []
+    if start != -1:
+        cur = None
+        for line in text[start + len("ВОПРОСЫ:"):end].splitlines():
+            m = re.match(r"^\s*(\d+)[.)]\s+(.*\S)", line)
+            if m:
+                cur = [m.group(1), m.group(2)]
+                qs.append(cur)
+            elif cur and line.strip():
+                cur[1] += " " + line.strip()
+    return int(marks[-1].group(1)), [tuple(q) for q in qs]
+
+
+def all_jobs():
+    if not os.path.isdir(JOBS):
+        return []
+    return [Job(d) for d in sorted(os.listdir(JOBS), key=lambda d: int(d) if d.isdigit() else 0) if d.isdigit()]
+
+
+def find_job(arg):
+    if not arg or not arg.isdigit() or not os.path.isdir(os.path.join(JOBS, arg)):
+        die(f"нет задания с номером {arg!r} (см. bunker-batch status)")
+    return Job(arg)
+
+
+def prompt_hash(prompt):
+    return hashlib.sha256(" ".join(prompt.split()).encode()).hexdigest()
+
+
+def read_jobs_file(path):
+    prompts, cur = [], None
+    with open(path) as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if line.lstrip().startswith("#"):
+                continue
+            if not line.strip():
+                cur = None
+                continue
+            if line[0] in " \t" and cur is not None:
+                prompts[-1] += " " + line.strip()
+            else:
+                prompts.append(line.strip())
+                cur = True
+    return prompts
+
+
+def register_project():
+    os.makedirs(REGISTRY, exist_ok=True)
+    cwd = os.getcwd()
+    with open(os.path.join(REGISTRY, hashlib.sha256(cwd.encode()).hexdigest()[:16]), "w") as f:
+        f.write(cwd + "\n")
+
+
+def spawn(job):
+    """Запускает воркер отдельной сессией: он переживёт docker exec и терминал."""
+    job.drop("pid")
+    log = open(job.path("worker.log"), "a")
+    p = subprocess.Popen([sys.executable, "-I", SELF, "_worker", str(job.id)],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    job.put("pid", p.pid)
+
+
+def queue(job, mode, message):
+    job.put("mode", mode)
+    if mode == "fresh":
+        job.put("session", uuid.uuid4())
+        job.drop("manual")
+    else:
+        job.put("reply", message)
+    job.put("queued", now())
+    job.put("state", "queued")
+    spawn(job)
+
+
+# ---------- команды ----------
+
+def cmd_run(args):
+    if len(args) != 1 or not os.path.isfile(args[0]):
+        die("укажите файл заданий: bunker-batch run <файл>")
+    prompts = read_jobs_file(args[0])
+    if not prompts:
+        die(f"в {args[0]} нет заданий")
+    os.makedirs(JOBS, exist_ok=True)
+    with open(os.path.join(STATE, ".gitignore"), "w") as f:
+        f.write("*\n")
+    register_project()
+
+    by_hash = {j.get("hash"): j for j in all_jobs()}
+    started = skipped = 0
+    for prompt in prompts:
+        h = prompt_hash(prompt)
+        job = by_hash.get(h)
+        if job:
+            st = job.state()
+            if st in ACTIVE or st == "done":
+                print(f"  #{job.id} {'уже идёт' if st in ACTIVE else 'уже готово'}: {job.title(60)}")
+                skipped += 1
+                continue
+        else:
+            ids = [j.id for j in all_jobs()]
+            job = Job(max(ids, default=0) + 1)
+            os.makedirs(job.dir)
+            job.put("prompt", prompt)
+            job.put("hash", h)
+            by_hash[h] = job
+        for name in ("started", "finished", "exit", "seen", "reply"):
+            job.drop(name)
+        queue(job, "fresh", None)
+        print(f"  #{job.id} в очереди: {job.title(60)}")
+        started += 1
+    print(f"запущено {started}, пропущено {skipped}; одновременно идут не больше {MAX_JOBS}. "
+          f"Ход работы: bunker-batch status")
+
+
+def fmt_time(job):
+    s, f = job.get("started"), job.get("finished")
+    if not s:
+        return ""
+    t0 = dt.datetime.fromisoformat(s)
+    t1 = dt.datetime.fromisoformat(f) if f and job.state() not in ACTIVE else dt.datetime.now().astimezone()
+    mins = int((t1 - t0).total_seconds() // 60)
+    return f"{t0:%d.%m %H:%M} {mins // 60}:{mins % 60:02d}"
+
+
+STATE_RU = {"queued": "в очереди", "running": "идёт", "done": "готово", "failed": "упало",
+            "timeout": "таймаут", "interrupted": "прервано", "cancelled": "отменено"}
+
+
+def cmd_status(args):
+    if args:
+        return status_one(find_job(args[0]))
+    jobs = all_jobs()
+    if not jobs:
+        print("заданий нет: bunker-batch run <файл>")
+        return
+    counts, rows, with_q = {}, [], 0
+    for j in jobs:
+        st = j.state()
+        counts[st] = counts.get(st, 0) + 1
+        n, _ = j.questions() if st == "done" else (None, [])
+        open_q = len(j.open_questions())
+        with_q += 1 if open_q else 0
+        if st == "done" and j.get("manual"):
+            qcol = "вручную"
+        elif st == "done":
+            qcol = "?" if n is None else (str(open_q) if open_q or not n else f"{n} отлож.")
+        else:
+            qcol = ""
+        rows.append((f"#{j.id}", STATE_RU.get(st, st), qcol, fmt_time(j), j.title()))
+    order = ["done", "running", "queued", "failed", "timeout", "interrupted", "cancelled"]
+    summary = ", ".join(f"{STATE_RU[s]} {counts[s]}" for s in order if counts.get(s))
+    print(f"всего {len(jobs)}: {summary}; ждут ответа {with_q}")
+    hdr = ("№", "состояние", "вопросы", "начало  длит.", "промпт")
+    w = [max(len(r[i]) for r in rows + [hdr]) for i in range(4)]
+    for r in [hdr] + rows:
+        print("  ".join(r[i].ljust(w[i]) for i in range(4)), r[4])
+    hints = []
+    if with_q:
+        hints.append("ответить на вопросы: bunker-batch answer")
+    if any(counts.get(s) for s in FAILED):
+        hints.append("перезапустить упавшие: bunker-batch run <тот же файл>")
+    if hints:
+        print("\n" + "; ".join(hints))
+
+
+def status_one(job):
+    st = job.state()
+    res = job.result()
+    print(f"задание #{job.id}: {STATE_RU.get(st, st)}")
+    print(f"промпт: {job.get('prompt')}")
+    print(f"сессия: {job.get('session')}")
+    if job.get("started"):
+        print(f"время: {fmt_time(job)} (ч:мм)")
+    if res.get("total_cost_usd") is not None:
+        print(f"стоимость: ${res['total_cost_usd']:.2f}")
+    if st in FAILED or res.get("is_error"):
+        print(f"код выхода: {job.get('exit', '—')}")
+        for name in ("stderr.log", "worker.log"):
+            try:
+                with open(job.path(name)) as f:
+                    tail = f.read()[-3000:].strip()
+            except FileNotFoundError:
+                tail = ""
+            if tail:
+                print(f"\n--- {name} (конец) ---\n{tail}")
+    text = res.get("result")
+    if text:
+        print(f"\n--- последний ответ ---\n{text}")
+
+
+def cmd_answer(args):
+    if args and args[0].isdigit():
+        return answer_interactive(find_job(args[0]))
+    if args == ["--send"]:
+        return answers_send()
+    if args in ([], ["--prepare"]):
+        return answers_prepare(edit_hint=args == [])
+    die("использование: bunker-batch answer [номер | --send]")
+
+
+def answer_interactive(job):
+    st = job.state()
+    if st in ACTIVE:
+        die(f"задание #{job.id} ещё идёт, дождитесь конца или bunker-batch cancel {job.id}")
+    if not sys.stdin.isatty():
+        die("интерактивной сессии нужен терминал")
+    job.put("manual", now())
+    os.execvp("claude", ["claude", "--resume", job.get("session"), "--dangerously-skip-permissions"])
+
+
+def answers_prepare(edit_hint):
+    if os.path.exists(ANSWERS):
+        print(f"{ANSWERS} уже есть: дозаполните его и отправьте (bunker-batch answer --send)")
+        return
+    blocks = []
+    for j in all_jobs():
+        qs = j.open_questions()
+        if not qs:
+            continue
+        lines = [f"## Задание {j.id} · {j.title(90)}", ""]
+        for num, text in qs:
+            lines += [f"### Вопрос {num}", text, "Ответ: ", ""]
+        blocks.append("\n".join(lines))
+    if not blocks:
+        print("открытых вопросов нет")
+        return
+    head = ("# Ответы на вопросы фоновых заданий\n"
+            "# Впишите ответ после «Ответ:», можно в несколько строк. Пустой ответ: оставить, как задание решило само.\n"
+            "# Сохраните файл. Ответы уйдут заданиям, когда закроете редактор или запустите bunker-batch answer --send.\n\n")
+    with open(ANSWERS, "w") as f:
+        f.write(head + "\n".join(blocks))
+    print(f"вопросы из {len(blocks)} заданий: {os.path.abspath(ANSWERS)}")
+    if edit_hint and not os.environ.get("BUNKER_BATCH_EDITOR_FLOW"):
+        print("заполните ответы и запустите bunker-batch answer --send")
+
+
+def parse_answers(text):
+    """{номер задания: [(номер вопроса, вопрос, ответ)]} — только вопросы с ответом."""
+    out = {}
+    for jm in re.finditer(r"^## Задание (\d+)[^\n]*\n(.*?)(?=^## Задание \d+|\Z)", text, re.M | re.S):
+        jid, body = int(jm.group(1)), jm.group(2)
+        out.setdefault(jid, [])
+        for qm in re.finditer(r"^### Вопрос (\S+)[^\n]*\n(.*?)(?=^### Вопрос |\Z)", body, re.M | re.S):
+            parts = re.split(r"^Ответ:", qm.group(2), maxsplit=1, flags=re.M)
+            if len(parts) == 2 and parts[1].strip():
+                out[jid].append((qm.group(1), parts[0].strip(), parts[1].strip()))
+    return out
+
+
+def answers_send():
+    if not os.path.exists(ANSWERS):
+        die(f"нет файла {ANSWERS}: сначала bunker-batch answer")
+    with open(ANSWERS) as f:
+        parsed = parse_answers(f.read())
+    sent = kept = 0
+    for jid, answers in parsed.items():
+        if not os.path.isdir(os.path.join(JOBS, str(jid))):
+            continue
+        job = Job(jid)
+        if job.state() != "done":
+            print(f"  #{jid}: пропущено, задание сейчас «{STATE_RU.get(job.state(), job.state())}»")
+            continue
+        job.put("seen", job.get("finished"))
+        if not answers:
+            kept += 1
+            continue
+        msg = ["Человек ответил на вопросы из твоего последнего ответа.", ""]
+        for num, q, a in answers:
+            msg += [f"Вопрос {num}: {q}", f"Ответ: {a}", ""]
+        msg += ["На остальные вопросы ответа нет: принятое тобой остаётся в силе.",
+                "Доделай работу с учётом ответов и обнови всё, что от них зависит: файлы, отчёты, итоги. "
+                "Затем снова закончи ответ блоком ВОПРОСЫ и строкой QUESTIONS."]
+        queue(job, "reply", "\n".join(msg))
+        print(f"  #{jid}: ответов {len(answers)}, ушло в фон")
+        sent += 1
+    os.makedirs(os.path.join(STATE, "answers"), exist_ok=True)
+    shutil.move(ANSWERS, os.path.join(STATE, "answers", dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".md"))
+    print(f"отправлено заданий: {sent}; оставлено как есть: {kept}. Ход работы: bunker-batch status")
+
+
+def kill_group(pid):
+    try:
+        os.killpg(int(pid), signal.SIGTERM)
+    except (ProcessLookupError, ValueError, PermissionError):
+        pass
+
+
+def cmd_cancel(args):
+    targets = [find_job(args[0])] if args else [j for j in all_jobs() if j.state() in ACTIVE]
+    if not targets:
+        print("нечего отменять")
+        return
+    for j in targets:
+        if j.state() not in ACTIVE:
+            print(f"  #{j.id}: не идёт ({STATE_RU.get(j.state(), j.state())})")
+            continue
+        j.put("state", "cancelled")
+        j.put("finished", now())
+        kill_group(j.get("cpid"))
+        kill_group(j.get("pid"))
+        print(f"  #{j.id}: отменено")
+
+
+def cmd_active(_):
+    """Код 0, если хоть в одном проекте контейнера есть живые задания (для caffeinate)."""
+    if not os.path.isdir(REGISTRY):
+        sys.exit(1)
+    for name in os.listdir(REGISTRY):
+        try:
+            with open(os.path.join(REGISTRY, name)) as f:
+                project = f.read().strip()
+            os.chdir(project)
+        except OSError:
+            continue
+        if any(j.state() in ACTIVE for j in all_jobs()):
+            sys.exit(0)
+    sys.exit(1)
+
+
+# ---------- воркер ----------
+
+def acquire_slot():
+    os.makedirs(SLOTS, exist_ok=True)
+    while True:
+        for i in range(1, MAX_JOBS + 1):
+            fd = os.open(os.path.join(SLOTS, str(i)), os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd  # держим до конца процесса
+            except BlockingIOError:
+                os.close(fd)
+        time.sleep(15)
+
+
+def cmd_worker(args):
+    job = Job(args[0])
+    job.put("pid", os.getpid())
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    acquire_slot()
+    if job.get("state") != "queued":
+        return  # отменили, пока ждали слот
+    job.put("state", "running")
+    job.put("started", now())
+    job.drop("finished")
+
+    if job.get("mode") == "reply":
+        head = ["-p", job.get("reply"), "--resume", job.get("session")]
+    else:
+        head = ["-p", job.get("prompt"), "--session-id", job.get("session")]
+    cmd = ["claude", *head, "--dangerously-skip-permissions",
+           "--append-system-prompt", BATCH_PROMPT, "--output-format", "json"]
+    if os.path.exists(job.path("result.json")):
+        os.replace(job.path("result.json"), job.path("result.prev.json"))
+
+    rc = None
+    with open(job.path("result.json"), "w") as out, open(job.path("stderr.log"), "a") as err:
+        err.write(f"--- {now()} {job.get('mode')}\n")
+        err.flush()
+        p = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
+        job.put("cpid", p.pid)
+        try:
+            rc = p.wait(timeout=parse_duration(TIMEOUT))
+        except subprocess.TimeoutExpired:
+            kill_group(p.pid)
+            try:
+                p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait()
+    job.put("exit", rc if rc is not None else "timeout")
+    job.put("finished", now())
+    if job.get("state") == "cancelled":
+        return
+    res = job.result()
+    if res.get("session_id"):
+        job.put("session", res["session_id"])
+    if rc is None:
+        job.put("state", "timeout")
+    elif rc == 0 and not res.get("is_error"):
+        job.put("state", "done")
+    else:
+        job.put("state", "failed")
+
+
+COMMANDS = {"run": cmd_run, "status": cmd_status, "st": cmd_status, "answer": cmd_answer,
+            "cancel": cmd_cancel, "_worker": cmd_worker, "_active": cmd_active}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) >= 2 else 1)
+    fn = COMMANDS.get(sys.argv[1])
+    if not fn:
+        die(f"нет команды {sys.argv[1]!r}; см. bunker-batch --help")
+    if fn not in (cmd_worker, cmd_active) and shutil.which("claude") is None:
+        die("нет claude в PATH")
+    fn(sys.argv[2:])
+
+
+if __name__ == "__main__":
+    main()
