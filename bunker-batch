@@ -35,7 +35,9 @@ STATE = ".bunker-batch"
 JOBS = os.path.join(STATE, "jobs")
 ANSWERS = "bunker-answers.md"
 HOME_STATE = os.path.join(os.path.expanduser("~/.claude"), "bunker-batch")
-SLOTS = os.path.join(HOME_STATE, "slots")
+# Слоты держим на диске самого контейнера: flock на каталоге, смонтированном
+# с macOS (~/.claude), не работает между процессами, и лимит не соблюдается.
+SLOTS = "/tmp/bunker-batch/slots"
 REGISTRY = os.path.join(HOME_STATE, "projects")
 MAX_JOBS = int(os.environ.get("BUNKER_BATCH_JOBS", "4"))
 TIMEOUT = os.environ.get("BUNKER_BATCH_TIMEOUT", "4h")

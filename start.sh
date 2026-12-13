@@ -448,6 +448,9 @@ bunker() {
 # Background Claude jobs in the current project: run, status, answer, cancel.
 # The jobs live in the container and outlive this terminal; see README.
 bunker-batch() {
+    # Docker Desktop prints "What's next" hints after docker exec; they only add noise here.
+    local DOCKER_CLI_HINTS=false
+    export DOCKER_CLI_HINTS
     local target_dir mapping inside=""
     resolve_project_dirs
     for mapping in "${PROJECT_MAPPINGS[@]}"; do
